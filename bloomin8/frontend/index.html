@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Bloomin8</title>
+    <!-- The backend rewrites this to `window.__BASE__ = "<ingress-path>"` when
+         serving index.html behind Home Assistant ingress. Left as "" for local
+         dev / when served at the root. -->
+    <script>
+      window.__BASE__ = window.__BASE__ || "";
+    </script>
+  </head>
+
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

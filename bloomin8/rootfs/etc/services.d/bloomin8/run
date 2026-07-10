@@ -1,0 +1,33 @@
+#!/usr/bin/with-contenv bashio
+# ==============================================================================
+# Start the Bloomin8 backend (FastAPI/uvicorn on the ingress port)
+# s6-overlay docs: https://github.com/just-containers/s6-overlay
+# ==============================================================================
+
+declare log_level
+
+## Get the 'log_level' key from the user config options.
+log_level=$(bashio::config 'log_level')
+
+bashio::log.info "Starting Bloomin8 backend (log_level=${log_level:="info"})..."
+
+## Align the container clock with Home Assistant's configured timezone so
+## cron schedules fire at the user's local wall-clock time and run-history
+## timestamps read as local (the backend reads this same TZ for its
+## APScheduler triggers). Falls back to the container default (UTC) if the
+## Supervisor doesn't report a timezone.
+if bashio::supervisor.ping 2>/dev/null && bashio::var.has_value "$(bashio::info.timezone)"; then
+    TZ=$(bashio::info.timezone)
+    export TZ
+    bashio::log.info "Using timezone: ${TZ}"
+else
+    bashio::log.warning "No timezone from Supervisor; using container default (UTC)."
+fi
+
+cd /opt/bloomin8/backend || bashio::exit.nok "Backend directory not found"
+
+## Run the FastAPI app under uvicorn
+exec python3 -m uvicorn app.main:app \
+    --host 0.0.0.0 \
+    --port 8099 \
+    --log-level "${log_level:="info"}"

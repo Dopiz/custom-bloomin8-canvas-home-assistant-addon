@@ -1,0 +1,32 @@
+[project]
+name = "bloomin8-backend"
+version = "0.1.0"
+description = "Bloomin8 Home Assistant add-on backend (FastAPI) — LAN control of a Bloomin8 e-ink Canvas"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "httpx>=0.27",
+    "playwright>=1.40",
+    "pillow>=10.0",
+    "apscheduler>=3.10,<4",
+    "bleak>=0.22",
+    "python-multipart>=0.0.9",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.setuptools]
+packages = ["app", "app.widgets"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"

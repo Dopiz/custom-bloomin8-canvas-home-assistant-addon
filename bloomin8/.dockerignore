@@ -1,0 +1,7 @@
+# Desktop dev virtualenv (Python 3.14) — never ship it into the image; the
+# runtime `pip3 install` builds fresh against the base image's interpreter.
+backend/.venv
+backend/**/__pycache__
+backend/.pytest_cache
+frontend/node_modules
+frontend/dist
