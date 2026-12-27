@@ -2,7 +2,7 @@
 Widgets-page commands and the scheduler (ported from the desktop
 `render_service.rs`):
 
-    fetch data -> render HTML -> headless capture -> (push) upload_and_show
+    fetch data -> render HTML -> headless capture -> (push) wake -> upload_and_show
 
 `now` drives the crypto "updated at" stamp and the countdown day count, so a
 scheduler run or a test can inject a fixed clock. Image widgets never reach the
@@ -13,11 +13,11 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import httpx
 
-from . import render, storage
+from . import link, render, storage
 from .device import DeviceClient
 from .models import WidgetRenderConfig
 from .widgets import countdown, crypto, weather
@@ -69,28 +69,34 @@ async def render_widget_config(
 async def push_widget_config(
     client: DeviceClient,
     req: WidgetRenderConfig,
-    panel_width: int,
-    panel_height: int,
+    cached_panel_size: Optional[tuple[int, int]],
     cache_dir: Path,
     gallery: str,
     now: datetime,
-) -> dict[str, str]:
-    await client.wake_if_needed()
-    jpeg = await render_widget_config(
-        req, panel_width, panel_height, cache_dir, now, rotate_to_panel=True
+) -> dict[str, Any]:
+    """Render then push. The render runs before the device is woken whenever
+    the panel size is already cached (see `link.push_rendered`)."""
+
+    async def render_jpeg(w: int, h: int) -> bytes:
+        return await render_widget_config(req, w, h, cache_dir, now, rotate_to_panel=True)
+
+    return await link.push_rendered(
+        client,
+        cached_panel_size,
+        render_jpeg,
+        req.upload_prefix(),
+        gallery,
+        now.strftime("%Y%m%d_%H%M%S"),
     )
-    timestamp = now.strftime("%Y%m%d_%H%M%S")
-    return await client.upload_and_show(jpeg, req.upload_prefix(), gallery, timestamp)
 
 
 async def push_image_widget(
     client: DeviceClient,
     req: WidgetRenderConfig,
-    panel_width: int,
-    panel_height: int,
+    cached_panel_size: Optional[tuple[int, int]],
     now: datetime,
     gallery: str,
-) -> dict[str, str]:
+) -> dict[str, Any]:
     """Image-schedule push: read the library original and size it to the panel
     with the manual push dialog's exact settings, then upload."""
     items = storage.load_library()
@@ -98,25 +104,23 @@ async def push_image_widget(
     if item is None:
         raise ValueError(f"image {req.library_id!r} is no longer in the library")
     data = storage.library_item_file(item).read_bytes()
-    jpeg = render.process_push_image(
-        data,
-        panel_width,
-        panel_height,
-        landscape=(req.orientation == "landscape"),
-        rotate_cw=True,  # image schedules don't expose direction
-        mode=req.mode or "auto",
-        border_white=(req.border == "white"),
+
+    async def render_jpeg(w: int, h: int) -> bytes:
+        return render.process_push_image(
+            data,
+            w,
+            h,
+            landscape=(req.orientation == "landscape"),
+            rotate_cw=True,  # image schedules don't expose direction
+            mode=req.mode or "auto",
+            border_white=(req.border == "white"),
+        )
+
+    return await link.push_rendered(
+        client,
+        cached_panel_size,
+        render_jpeg,
+        req.upload_prefix(),
+        gallery,
+        now.strftime("%Y%m%d_%H%M%S"),
     )
-    await client.wake_if_needed()
-    timestamp = now.strftime("%Y%m%d_%H%M%S")
-    return await client.upload_and_show(jpeg, req.upload_prefix(), gallery, timestamp)
-
-
-async def panel_size(client: DeviceClient) -> tuple[int, int]:
-    """Active device's panel size, falling back to the portrait-native default
-    when it can't be reached (so preview works offline)."""
-    try:
-        info: dict[str, Any] = await client.info()
-        return int(info["width"]), int(info["height"])
-    except Exception:
-        return render.DEFAULT_W, render.DEFAULT_H

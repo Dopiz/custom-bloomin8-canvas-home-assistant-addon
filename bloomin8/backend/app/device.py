@@ -62,6 +62,22 @@ class DeviceClient:
 
     # --- core read ---------------------------------------------------------
 
+    async def is_reachable(self, timeout: float) -> bool:
+        """Side-effect-free liveness check: a bare TCP connect to the device's
+        HTTP port, with no request sent. Any HTTP request resets the firmware's
+        `max_idle` timer and keeps a battery-powered Canvas awake; a TCP
+        handshake does not. A sleeping device is off Wi-Fi, so this is False."""
+        url = httpx.URL(self.base_url)
+        port = url.port or (443 if url.scheme == "https" else 80)
+        try:
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection(url.host, port), timeout
+            )
+        except (OSError, asyncio.TimeoutError):
+            return False
+        writer.close()
+        return True
+
     async def info(self) -> dict[str, Any]:
         async with httpx.AsyncClient(timeout=INFO_TIMEOUT) as c:
             r = await c.get(self._url("/deviceInfo"))
@@ -133,10 +149,12 @@ class DeviceClient:
         self,
         poll_interval: float = WAKE_POLL_INTERVAL,
         wake_budget: float = WAKE_BUDGET,
-    ) -> None:
+    ) -> dict[str, Any]:
+        """Ensure the device is awake (BLE pulse if needed). Returns the
+        `/deviceInfo` that proved it, so callers get the panel size and a fresh
+        status snapshot without a second request."""
         try:
-            await self.info()
-            return
+            return await self.info()
         except Exception:
             pass
 
@@ -157,8 +175,7 @@ class DeviceClient:
         deadline = loop.time() + wake_budget
         while True:
             try:
-                await self.info()
-                return
+                return await self.info()
             except Exception:
                 pass
             if loop.time() >= deadline:
@@ -185,9 +202,10 @@ class DeviceClient:
 
     async def upload_and_show(
         self, data: bytes, prefix: str, gallery: str, timestamp: str
-    ) -> dict[str, str]:
+    ) -> dict[str, Any]:
         """Upload under a fresh `<prefix>_<timestamp>.jpg`, display it, and
-        verify the panel actually picked it up. Returns {"filename", "gallery"}.
+        verify the panel actually picked it up. Returns {"filename", "gallery",
+        "info"} — `info` is the `/deviceInfo` used for the verification.
         """
         filename = f"{prefix}_{timestamp}.jpg"
         await self.upload(data, filename, gallery, True)
@@ -199,7 +217,7 @@ class DeviceClient:
                 f"upload reported success but the device is showing {shown!r}, "
                 f"not {filename!r} — check for a firmware caching issue"
             )
-        return {"filename": filename, "gallery": gallery}
+        return {"filename": filename, "gallery": gallery, "info": info}
 
     # --- galleries ---------------------------------------------------------
 

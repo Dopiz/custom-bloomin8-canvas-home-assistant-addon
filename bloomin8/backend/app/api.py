@@ -7,6 +7,7 @@ the active device, and performs a single operation — no long-lived client
 """
 from __future__ import annotations
 
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -14,7 +15,7 @@ from pathlib import Path
 from fastapi import APIRouter, File, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
 
-from . import ble, geo, render, render_service, storage
+from . import ble, geo, link, render, render_service, storage
 from .device import DeviceClient, DeviceError, client_for_device
 from .models import (
     AppConfig,
@@ -45,6 +46,16 @@ def _active_client() -> DeviceClient:
     return client_for_device(device)
 
 
+def _active_target() -> tuple[str, DeviceClient]:
+    """The active device's id together with its client — for endpoints that
+    also read/write that device's cached status snapshot."""
+    config = storage.load_config()
+    device = config.active_device()
+    if device is None:
+        raise ValueError(NO_DEVICE)
+    return device.id, _active_client()
+
+
 def _active_device_id() -> str:
     config = storage.load_config()
     device = config.active_device()
@@ -67,15 +78,27 @@ async def put_config(config: AppConfig) -> Response:
     return Response(status_code=204)
 
 
-@router.get("/device/info")
-async def device_info() -> dict:
-    return await _active_client().info()
+@router.get("/device/status")
+async def device_status(refresh: bool = False) -> dict:
+    """The active device's status, **never waking it** and sending as little as
+    possible (see `link.status`): a sleeping device answers from the cached
+    snapshot; `refresh=true` (the user pressed Refresh, or an action just
+    changed something) fetches one live `/deviceInfo` only if the device is
+    already awake."""
+    device_id, client = _active_target()
+    return await link.status(client, device_id, refresh, int(time.time()))
 
 
-@router.post("/device/wake", status_code=204)
-async def device_wake() -> Response:
-    await _active_client().wake_if_needed()
-    return Response(status_code=204)
+@router.post("/device/wake")
+async def device_wake() -> dict:
+    """Explicit user wake: BLE pulse if needed, then the fresh status (the
+    `/deviceInfo` that proved it awake doubles as the new snapshot)."""
+    device_id, client = _active_target()
+    async with link.lock_device(device_id):
+        info = await client.wake_if_needed()
+    now = int(time.time())
+    link.record(device_id, info, now)
+    return {"info": info, "seen_at": now, "reachable": True}
 
 
 @router.post("/device/sleep", status_code=204)
@@ -266,38 +289,49 @@ async def push_image(req: PushImageRequest) -> dict:
     item = next((i for i in storage.load_library() if i.id == req.library_id), None)
     if item is None:
         raise ValueError(f"image {req.library_id!r} is no longer in the library")
-    client = _active_client()
-    pw, ph = await render_service.panel_size(client)
+    device_id, client = _active_target()
     data = storage.library_item_file(item).read_bytes()
-    jpeg = render.process_push_image(
-        data,
-        pw,
-        ph,
-        landscape=(req.orientation == "landscape"),
-        rotate_cw=(req.rotate != "ccw"),
-        mode=req.mode,
-        border_white=(req.border == "white"),
-    )
-    await client.wake_if_needed()
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    outcome = await client.upload_and_show(jpeg, "photo", "default", timestamp)
+
+    async def render_jpeg(pw: int, ph: int) -> bytes:
+        return render.process_push_image(
+            data,
+            pw,
+            ph,
+            landscape=(req.orientation == "landscape"),
+            rotate_cw=(req.rotate != "ccw"),
+            mode=req.mode,
+            border_white=(req.border == "white"),
+        )
+
+    async with link.lock_device(device_id):
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        outcome = await link.push_rendered(
+            client,
+            link.cached_panel_size(device_id),
+            render_jpeg,
+            "photo",
+            "default",
+            timestamp,
+        )
+    link.record(device_id, outcome["info"], int(time.time()))
     return {"filename": outcome["filename"]}
 
 
 # --- widgets & geo ---------------------------------------------------------
 
 
-async def _preview_panel_size() -> tuple[int, int]:
-    try:
-        client = _active_client()
-    except ValueError:
-        return render.DEFAULT_W, render.DEFAULT_H
-    return await render_service.panel_size(client)
+def _preview_panel_size() -> tuple[int, int]:
+    """Panel size from the active device's cached snapshot (default before it
+    has ever answered). Never contacts the device — previews must not keep a
+    battery-powered panel awake."""
+    device = storage.load_config().active_device()
+    size = link.cached_panel_size(device.id) if device else None
+    return size or (render.DEFAULT_W, render.DEFAULT_H)
 
 
 @router.post("/widgets/preview")
 async def widgets_preview(req: WidgetRenderConfig) -> Response:
-    pw, ph = await _preview_panel_size()
+    pw, ph = _preview_panel_size()
     # Preview shows the upright render (rotate_to_panel=False).
     jpeg = await render_service.render_widget_config(
         req, pw, ph, storage.widget_cache_dir(), datetime.now(), rotate_to_panel=False
@@ -307,15 +341,19 @@ async def widgets_preview(req: WidgetRenderConfig) -> Response:
 
 @router.post("/widgets/push")
 async def widgets_push(req: WidgetRenderConfig) -> dict:
-    client = _active_client()
-    pw, ph = await render_service.panel_size(client)
-    now = datetime.now()
-    if req.kind == "image":
-        outcome = await render_service.push_image_widget(client, req, pw, ph, now, "default")
-    else:
-        outcome = await render_service.push_widget_config(
-            client, req, pw, ph, storage.widget_cache_dir(), "default", now
-        )
+    device_id, client = _active_target()
+    async with link.lock_device(device_id):
+        cached_size = link.cached_panel_size(device_id)
+        now = datetime.now()
+        if req.kind == "image":
+            outcome = await render_service.push_image_widget(
+                client, req, cached_size, now, "default"
+            )
+        else:
+            outcome = await render_service.push_widget_config(
+                client, req, cached_size, storage.widget_cache_dir(), "default", now
+            )
+    link.record(device_id, outcome["info"], int(time.time()))
     return {"filename": outcome["filename"]}
 
 
