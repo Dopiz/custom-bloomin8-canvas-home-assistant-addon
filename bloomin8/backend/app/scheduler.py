@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from datetime import datetime, tzinfo
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
@@ -27,7 +28,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
-from . import render, render_service, storage
+from . import link, render, render_service, storage
 from .device import client_for_device
 from .models import HistoryEntry, Schedule
 
@@ -222,17 +223,21 @@ async def _push_for_schedule(schedule: Schedule) -> str:
         raise RuntimeError("device LAN IP is empty — save the connection settings first")
 
     client = client_for_device(device)
-    pw, ph = await render_service.panel_size(client)
-    now = now_local()
-
-    if schedule.widget.kind == "image":
-        outcome = await render_service.push_image_widget(
-            client, schedule.widget, pw, ph, now, WIDGET_GALLERY
-        )
-    else:
-        outcome = await render_service.push_widget_config(
-            client, schedule.widget, pw, ph, storage.widget_cache_dir(), WIDGET_GALLERY, now
-        )
+    # Serialize with any other push to this device, and take the panel size
+    # from the cached snapshot so everything slow happens before the device is
+    # woken (see `link`).
+    async with link.lock_device(device.id):
+        cached_size = link.cached_panel_size(device.id)
+        now = now_local()
+        if schedule.widget.kind == "image":
+            outcome = await render_service.push_image_widget(
+                client, schedule.widget, cached_size, now, WIDGET_GALLERY
+            )
+        else:
+            outcome = await render_service.push_widget_config(
+                client, schedule.widget, cached_size, storage.widget_cache_dir(), WIDGET_GALLERY, now
+            )
+    link.record(device.id, outcome["info"], int(time.time()))
     return outcome["filename"]
 
 
