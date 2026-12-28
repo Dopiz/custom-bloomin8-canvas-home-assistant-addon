@@ -6,6 +6,10 @@ Push images, manage the device's on-panel galleries/playlists, render widgets
 cron expressions. Everything runs locally inside this add-on; scheduling is
 done by the add-on itself (not a device-side API).
 
+> **Unofficial — personal research project.** Not an official BLOOMIN8 /
+> ARPOBOT product and not connected to them (or to Home Assistant / Nabu Casa)
+> in any way. Provided as is, without warranty; use at your own risk.
+
 ## Installation
 
 1. Add this repository to your Home Assistant instance:
