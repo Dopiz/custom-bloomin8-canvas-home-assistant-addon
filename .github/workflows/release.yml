@@ -1,0 +1,117 @@
+name: Release
+
+# Manual, one-click release: bump the add-on version, make sure the changelog
+# has an entry for it, commit to main, tag it, and publish a GitHub Release —
+# all from a single "Run workflow" click.
+#
+#   Actions -> Release -> Run workflow -> enter version (e.g. 0.2.0)
+#
+# Home Assistant builds the add-on from this repository's Dockerfile and
+# detects updates purely from `version` in bloomin8/config.yaml, so there is
+# nothing to build or upload here: once the bump lands on main, users see the
+# new version after "Check for updates" in the Add-on Store.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, e.g. 0.2.0 (no leading v)"
+        required: true
+      publish:
+        description: "Publish now (uncheck to leave it as a draft)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      INPUT_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Validate version
+        id: version
+        run: |
+          set -euo pipefail
+          VERSION="${INPUT_VERSION#v}"   # tolerate a leading "v"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'$VERSION' is not a version like 0.2.0"
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null; then
+            echo "::error::tag v$VERSION already exists"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      # GitHub's auto-generated notes for everything merged since the previous
+      # tag (grouped by PR, with a "Full Changelog" link). Used as the Release
+      # body, and as the changelog entry when one wasn't written by hand.
+      - name: Generate release notes
+        run: |
+          set -euo pipefail
+          gh api "repos/${{ github.repository }}/releases/generate-notes" \
+            -f tag_name="v${{ steps.version.outputs.version }}" \
+            -f target_commitish=main --jq .body > "$RUNNER_TEMP/notes.md"
+
+      - name: Bump version (bloomin8/config.yaml)
+        run: |
+          set -euo pipefail
+          sed -i -E 's/^version: .*/version: "${{ steps.version.outputs.version }}"/' bloomin8/config.yaml
+          grep -n '^version:' bloomin8/config.yaml
+
+      # Home Assistant shows bloomin8/CHANGELOG.md in the update dialog. A
+      # hand-written `## <version>` section (merged beforehand) is kept as is;
+      # otherwise one is created from the merged PR titles.
+      - name: Update changelog
+        run: |
+          set -euo pipefail
+          V="${{ steps.version.outputs.version }}"
+          FILE=bloomin8/CHANGELOG.md
+          if grep -qxF "## $V" "$FILE"; then
+            echo "CHANGELOG already has a $V section — keeping it."
+            exit 0
+          fi
+          # "* Title by @user in https://…/pull/12" -> "- Title (#12)"
+          ENTRIES=$(grep -E '^\* ' "$RUNNER_TEMP/notes.md" \
+            | grep -v 'made their first contribution' \
+            | sed -E 's|^\* (.*) by @[^ ]+ in .*/pull/([0-9]+)$|- \1 (#\2)|; s|^\* |- |' || true)
+          [ -n "$ENTRIES" ] || ENTRIES="- Maintenance release."
+          {
+            echo "# Changelog"
+            echo
+            echo "## $V"
+            echo
+            echo "$ENTRIES"
+            # Everything after the original "# Changelog" heading line.
+            tail -n +2 "$FILE"
+          } > "$FILE.new"
+          mv "$FILE.new" "$FILE"
+
+      - name: Commit + tag
+        run: |
+          set -euo pipefail
+          V="${{ steps.version.outputs.version }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bloomin8/config.yaml bloomin8/CHANGELOG.md
+          # Nothing to commit if the version was already bumped by hand — the
+          # tag and Release are still created for the current main.
+          git diff --cached --quiet || git commit -m "chore: release v$V"
+          git tag "v$V"
+          git push origin HEAD:main
+          git push origin "v$V"
+
+      - name: Create GitHub Release
+        run: |
+          set -euo pipefail
+          V="${{ steps.version.outputs.version }}"
+          gh release create "v$V" --title "v$V" --notes-file "$RUNNER_TEMP/notes.md" \
+            ${{ !inputs.publish && '--draft' || '' }}
