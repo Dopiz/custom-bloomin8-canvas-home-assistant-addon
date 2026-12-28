@@ -1,5 +1,5 @@
 name: Bloomin8 Canvas
-version: "0.2.0"
+version: "0.1.1"
 slug: bloomin8
 description: Control a Bloomin8 e-ink Canvas over the LAN - push images, manage galleries/playlists, render widgets (crypto/weather/countdown), and cron-schedule recurring refreshes.
 url: "https://github.com/Dopiz/custom-bloomin8-canvas-home-assistant-addon/tree/main/bloomin8"
